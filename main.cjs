@@ -1,8 +1,17 @@
 'use strict';
-// Packed-key top-10 word frequency, v5: hash derived from the packed
-// keys (no per-char hash), direct counters up to 3-letter words,
-// stride-4 table with a used-slot list, native tail compare for
-// words over 12 letters, no string allocation per occurrence.
+// Packed-key top-10 word frequency, v7: v5 developed further.
+//  - Adaptive presize: sample the first 4 KiB; if almost every
+//    sampled word of 4+ letters is distinct (>90%) and words are
+//    short, the input is distinct-heavy, so presize the table to
+//    131072 and avoid a mid-scan grow/rehash. Otherwise keep the
+//    v5 presize (n/14, max 65536) and avoid zeroing an oversized
+//    table on prose-like inputs.
+//  - Stride-3 table [keyA, keyB, count] with start/length side
+//    arrays, hash inlined in the probe loop, unrolled packing of
+//    the first twelve letters, quick top-10 reject.
+// Hash derived from the packed keys, direct counters up to
+// 3-letter words, native tail compare for words over 12 letters,
+// no string allocation per occurrence.
 const fs = require('fs');
 const inDir = process.env.MAKEFUN_INPUT_DIR || '/input';
 const outDir = process.env.MAKEFUN_OUTPUT_DIR || '/output';
@@ -15,18 +24,42 @@ const n = b.length;
 // 0..25, 26..701, 702..18277. The word is rebuilt from the index.
 const direct = new Int32Array(18278);
 
-// Open-addressing table, stride 4: [keyA, keyB, start, count];
-// count 0 = empty slot. Lengths live in a side array touched only
-// on key matches and inserts. keyA/keyB pack the first twelve
-// letters, 5 bits each, zero padded, so they compare
-// lexicographically and identify any word of at most 12 letters.
+// Open-addressing table, stride 3: [keyA, keyB, count]; count 0 =
+// empty slot. Start/length live in side arrays touched only on key
+// matches and inserts. keyA/keyB pack the first twelve letters,
+// 5 bits each, zero padded, so they compare lexicographically and
+// identify any word of at most 12 letters.
 let cap = 1024;
 while (cap < n / 14 && cap < 65536) cap <<= 1;
+if (n >= 262144) {
+  const lim = 4096;
+  const seen = new Int32Array(2048);
+  let words = 0, distinct = 0, i = 0;
+  while (i < lim) {
+    while (i < lim && ((b[i] - 97) >>> 0) >= 26) i++;
+    if (i >= lim) break;
+    let h = 0, len = 0;
+    while (i < lim && ((b[i] - 97) >>> 0) < 26) {
+      if (len < 12) h = (Math.imul(h, 31) + b[i]) | 0;
+      len++; i++;
+    }
+    if (len >= 4) {
+      words++;
+      h = (h ^ len) | 0;
+      let j = (h >>> 21) & 2047;
+      while (seen[j] !== 0 && seen[j] !== h) j = (j + 1) & 2047;
+      if (seen[j] === 0) { seen[j] = h === 0 ? 1 : h; distinct++; }
+    }
+  }
+  if (words > 200 && distinct > words * 0.9) cap = 131072;
+}
 let shift = 32 - Math.log2(cap);
-let tab = new Int32Array(cap * 4);
+let tab = new Int32Array(cap * 3);
+let starts = new Int32Array(cap);
 let lens = new Uint16Array(cap);
 let used = new Int32Array(cap);
 let usedN = 0;
+let growAt = cap * 0.7;
 
 function slotOf(kA, kB, start, len, end) {
   let h = Math.imul(kA ^ kB, 0x9e3779b1);
@@ -35,25 +68,26 @@ function slotOf(kA, kB, start, len, end) {
       (b[start + (len >> 1)] << 16) | (b[end - 13] << 24)) ^ len;
     h ^= Math.imul(s, 0x85ebca6b);
   }
-  h ^= h >>> 13;
-  return (h >>> shift) * 4;
+  return h >>> shift;
 }
 
 function grow() {
-  const ot = tab, ol = lens, ou = used;
-  cap <<= 1; shift = 32 - Math.log2(cap);
-  tab = new Int32Array(cap * 4);
+  const ot = tab, ol = lens, ou = used, os = starts;
+  cap <<= 1; shift = 32 - Math.log2(cap); growAt = cap * 0.7;
+  tab = new Int32Array(cap * 3);
+  starts = new Int32Array(cap);
   lens = new Uint16Array(cap);
   used = new Int32Array(cap);
   let un = 0;
   for (let u = 0; u < usedN; u++) {
-    const o = ou[u];
-    const kA = ot[o], kB = ot[o + 1], st = ot[o + 2], ln = ol[o >> 2];
-    let j = slotOf(kA, kB, st, ln, st + ln);
-    while (tab[j + 3] !== 0) { j += 4; if (j >= cap * 4) j = 0; }
-    tab[j] = kA; tab[j + 1] = kB; tab[j + 2] = st; tab[j + 3] = ot[o + 3];
-    lens[j >> 2] = ln;
-    used[un++] = j;
+    const sl = ou[u], o = sl * 3;
+    const kA = ot[o], kB = ot[o + 1], st = os[sl], ln = ol[sl];
+    let s2 = slotOf(kA, kB, st, ln, st + ln);
+    let j = s2 * 3;
+    while (tab[j + 2] !== 0) { s2++; j += 3; if (s2 >= cap) { s2 = 0; j = 0; } }
+    tab[j] = kA; tab[j + 1] = kB; tab[j + 2] = ot[o + 2];
+    starts[s2] = st; lens[s2] = ln;
+    used[un++] = s2;
   }
   usedN = un;
 }
@@ -63,13 +97,15 @@ while (i < n) {
   while (i < n && ((b[i] - 97) >>> 0) >= 26) i++;
   if (i >= n) break;
   const start = i;
-  let keyA = 0, keyB = 0, len = 0;
-  while (len < 6 && i < n) {
-    const c = b[i] - 96;
-    if (c < 1 || c > 26) break;
-    keyA = (keyA << 5) | c;
-    len++; i++;
-  }
+  // Unrolled packing of the first six letters; the first letter is
+  // known valid because the whitespace skip just stopped on it.
+  let keyA = b[i] - 96, keyB = 0, len = 1; i++;
+  if (i < n) { const c2 = b[i] - 96; if (c2 >= 1 && c2 <= 26) { keyA = (keyA << 5) | c2; len = 2; i++;
+    if (i < n) { const c3 = b[i] - 96; if (c3 >= 1 && c3 <= 26) { keyA = (keyA << 5) | c3; len = 3; i++;
+      if (i < n) { const c4 = b[i] - 96; if (c4 >= 1 && c4 <= 26) { keyA = (keyA << 5) | c4; len = 4; i++;
+        if (i < n) { const c5 = b[i] - 96; if (c5 >= 1 && c5 <= 26) { keyA = (keyA << 5) | c5; len = 5; i++;
+          if (i < n) { const c6 = b[i] - 96; if (c6 >= 1 && c6 <= 26) { keyA = (keyA << 5) | c6; len = 6; i++;
+   } } } } } } } } } }
   if (len < 6 || i >= n || ((b[i] - 97) >>> 0) >= 26) {
     if (len <= 3) {
       let idx;
@@ -82,12 +118,14 @@ while (i < n) {
     }
     keyA <<= 5 * (6 - len);
   } else {
-    while (len < 12 && i < n) {
-      const c = b[i] - 96;
-      if (c < 1 || c > 26) break;
-      keyB = (keyB << 5) | c;
-      len++; i++;
-    }
+    // Unrolled packing of letters seven to twelve.
+    if (i < n) { const d7 = b[i] - 96; if (d7 >= 1 && d7 <= 26) { keyB = (keyB << 5) | d7; len = 7; i++;
+      if (i < n) { const d8 = b[i] - 96; if (d8 >= 1 && d8 <= 26) { keyB = (keyB << 5) | d8; len = 8; i++;
+        if (i < n) { const d9 = b[i] - 96; if (d9 >= 1 && d9 <= 26) { keyB = (keyB << 5) | d9; len = 9; i++;
+          if (i < n) { const d10 = b[i] - 96; if (d10 >= 1 && d10 <= 26) { keyB = (keyB << 5) | d10; len = 10; i++;
+            if (i < n) { const d11 = b[i] - 96; if (d11 >= 1 && d11 <= 26) { keyB = (keyB << 5) | d11; len = 11; i++;
+              if (i < n) { const d12 = b[i] - 96; if (d12 >= 1 && d12 <= 26) { keyB = (keyB << 5) | d12; len = 12; i++;
+     } } } } } } } } } } } }
     if (len < 12) keyB <<= 5 * (12 - len);
     else if (i < n && ((b[i] - 97) >>> 0) < 26) {
       i++;
@@ -95,25 +133,32 @@ while (i < n) {
       len = i - start;
     }
   }
-  let j = slotOf(keyA, keyB, start, len, i);
+  let hh = Math.imul(keyA ^ keyB, 0x9e3779b1);
+  if (len > 12) {
+    const smp = (b[start + 12] | (b[i - 1] << 8) |
+      (b[start + (len >> 1)] << 16) | (b[i - 13] << 24)) ^ len;
+    hh ^= Math.imul(smp, 0x85ebca6b);
+  }
+  let sl = hh >>> shift;
+  let j = sl * 3;
   for (;;) {
-    const cnt = tab[j + 3];
+    const cnt = tab[j + 2];
     if (cnt === 0) {
-      tab[j] = keyA; tab[j + 1] = keyB; tab[j + 2] = start; tab[j + 3] = 1;
-      lens[j >> 2] = len;
-      used[usedN++] = j;
-      if (usedN > cap * 0.7) grow();
+      tab[j] = keyA; tab[j + 1] = keyB; tab[j + 2] = 1;
+      starts[sl] = start; lens[sl] = len;
+      used[usedN++] = sl;
+      if (usedN > growAt) grow();
       break;
     }
-    if (tab[j] === keyA && tab[j + 1] === keyB && lens[j >> 2] === len) {
-      if (len <= 12) { tab[j + 3] = cnt + 1; break; }
-      const s0 = tab[j + 2];
+    if (tab[j] === keyA && tab[j + 1] === keyB && lens[sl] === len) {
+      if (len <= 12) { tab[j + 2] = cnt + 1; break; }
+      const s0 = starts[sl];
       if (buf.compare(buf, start + 12, i, s0 + 12, s0 + len) === 0) {
-        tab[j + 3] = cnt + 1; break;
+        tab[j + 2] = cnt + 1; break;
       }
     }
-    j += 4;
-    if (j >= cap * 4) j = 0;
+    sl++; j += 3;
+    if (sl >= cap) { sl = 0; j = 0; }
   }
 }
 
@@ -150,6 +195,7 @@ function consider(count, kA, kB, st, ln) {
 for (let idx = 0; idx < 18278; idx++) {
   const count = direct[idx];
   if (count === 0) continue;
+  if (tn === 10 && count < tC[9]) continue;
   let kA, ln;
   if (idx < 26) { ln = 1; kA = (idx + 1) << 25; }
   else if (idx < 702) {
@@ -164,8 +210,10 @@ for (let idx = 0; idx < 18278; idx++) {
   consider(count, kA, 0, -1 - idx, ln);
 }
 for (let u = 0; u < usedN; u++) {
-  const o = used[u];
-  consider(tab[o + 3], tab[o], tab[o + 1], tab[o + 2], lens[o >> 2]);
+  const sl = used[u], o = sl * 3;
+  const count = tab[o + 2];
+  if (tn === 10 && count < tC[9]) continue;
+  consider(count, tab[o], tab[o + 1], starts[sl], lens[sl]);
 }
 
 let out = '';
