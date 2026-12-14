@@ -1,138 +1,190 @@
 'use strict';
-// Packed-key top-10 word frequency, v4: presized tagged table,
-// byte-compare for long words, no string allocation per occurrence.
+// Packed-key top-10 word frequency, v5: hash derived from the packed
+// keys (no per-char hash), direct counters up to 3-letter words,
+// stride-4 table with a used-slot list, native tail compare for
+// words over 12 letters, no string allocation per occurrence.
 const fs = require('fs');
 const inDir = process.env.MAKEFUN_INPUT_DIR || '/input';
 const outDir = process.env.MAKEFUN_OUTPUT_DIR || '/output';
 const name = fs.readdirSync(inDir)[0];
 const buf = fs.readFileSync(inDir + '/' + name);
-const n = buf.length;
+const b = new Uint8Array(buf.buffer, buf.byteOffset, buf.length);
+const n = b.length;
 
-// Direct counters for 1- and 2-letter words.
-const smallCount = new Int32Array(702);
-const smallStart = new Int32Array(702).fill(-1);
+// Direct counters for 1-, 2- and 3-letter words: index ranges
+// 0..25, 26..701, 702..18277. The word is rebuilt from the index.
+const direct = new Int32Array(18278);
 
-// Open-addressing table, one Int32Array, stride 6:
-// [keyA, keyB, hash, start, len, count]; count 0 = empty slot.
+// Open-addressing table, stride 4: [keyA, keyB, start, count];
+// count 0 = empty slot. Lengths live in a side array touched only
+// on key matches and inserts. keyA/keyB pack the first twelve
+// letters, 5 bits each, zero padded, so they compare
+// lexicographically and identify any word of at most 12 letters.
 let cap = 1024;
-while (cap < n / 20 && cap < 65536) cap <<= 1;
-let mask = cap - 1;
-let tab = new Int32Array(cap * 6);
-let used = 0;
+while (cap < n / 14 && cap < 65536) cap <<= 1;
+let shift = 32 - Math.log2(cap);
+let tab = new Int32Array(cap * 4);
+let lens = new Uint16Array(cap);
+let used = new Int32Array(cap);
+let usedN = 0;
+
+function slotOf(kA, kB, start, len, end) {
+  let h = Math.imul(kA ^ kB, 0x9e3779b1);
+  if (len > 12) {
+    const s = (b[start + 12] | (b[end - 1] << 8) |
+      (b[start + (len >> 1)] << 16) | (b[end - 13] << 24)) ^ len;
+    h ^= Math.imul(s, 0x85ebca6b);
+  }
+  h ^= h >>> 13;
+  return (h >>> shift) * 4;
+}
 
 function grow() {
-  const old = tab, oldCap = cap;
-  cap <<= 1; mask = cap - 1;
-  tab = new Int32Array(cap * 6);
-  for (let i = 0; i < oldCap; i++) {
-    const o = i * 6;
-    if (old[o + 5] === 0) continue;
-    let j = (old[o + 2] & mask) * 6;
-    while (tab[j + 5] !== 0) { j += 6; if (j >= cap * 6) j = 0; }
-    tab[j] = old[o]; tab[j + 1] = old[o + 1]; tab[j + 2] = old[o + 2];
-    tab[j + 3] = old[o + 3]; tab[j + 4] = old[o + 4]; tab[j + 5] = old[o + 5];
+  const ot = tab, ol = lens, ou = used;
+  cap <<= 1; shift = 32 - Math.log2(cap);
+  tab = new Int32Array(cap * 4);
+  lens = new Uint16Array(cap);
+  used = new Int32Array(cap);
+  let un = 0;
+  for (let u = 0; u < usedN; u++) {
+    const o = ou[u];
+    const kA = ot[o], kB = ot[o + 1], st = ot[o + 2], ln = ol[o >> 2];
+    let j = slotOf(kA, kB, st, ln, st + ln);
+    while (tab[j + 3] !== 0) { j += 4; if (j >= cap * 4) j = 0; }
+    tab[j] = kA; tab[j + 1] = kB; tab[j + 2] = st; tab[j + 3] = ot[o + 3];
+    lens[j >> 2] = ln;
+    used[un++] = j;
   }
+  usedN = un;
 }
 
-let start = -1, len = 0, keyA = 0, keyB = 0, hash = 5381;
-for (let i = 0; i <= n; i++) {
-  const c = i < n ? buf[i] - 97 : -1;
-  if (c >= 0 && c < 26) {
-    if (len === 0) { start = i; keyA = 0; keyB = 0; hash = 5381; }
-    if (len < 6) keyA = (keyA << 5) | (c + 1);
-    else if (len < 12) keyB = (keyB << 5) | (c + 1);
-    hash = ((hash << 5) + hash + c) | 0;
-    len++;
-    continue;
+let i = 0;
+while (i < n) {
+  while (i < n && ((b[i] - 97) >>> 0) >= 26) i++;
+  if (i >= n) break;
+  const start = i;
+  let keyA = 0, keyB = 0, len = 0;
+  while (len < 6 && i < n) {
+    const c = b[i] - 96;
+    if (c < 1 || c > 26) break;
+    keyA = (keyA << 5) | c;
+    len++; i++;
   }
-  if (len === 0) continue;
-  if (len === 1) {
-    const idx = buf[start] - 97;
-    if (smallCount[idx] === 0) smallStart[idx] = start;
-    smallCount[idx]++;
-  } else if (len === 2) {
-    const idx = 26 + (buf[start] - 97) * 26 + (buf[start + 1] - 97);
-    if (smallCount[idx] === 0) smallStart[idx] = start;
-    smallCount[idx]++;
+  if (len < 6 || i >= n || ((b[i] - 97) >>> 0) >= 26) {
+    if (len <= 3) {
+      let idx;
+      if (len === 1) idx = keyA - 1;
+      else if (len === 2) idx = 26 + ((keyA >> 5) - 1) * 26 + (keyA & 31) - 1;
+      else idx = 702 + (((keyA >> 10) - 1) * 26 + ((keyA >> 5) & 31) - 1) * 26 +
+        (keyA & 31) - 1;
+      direct[idx]++;
+      continue;
+    }
+    keyA <<= 5 * (6 - len);
   } else {
-    if (len < 6) keyA <<= 5 * (6 - len);
-    else if (len < 12) keyB <<= 5 * (12 - len);
-    let h = hash ^ (hash >>> 13);
-    h = Math.imul(h, 0x5bd1e995); h ^= h >>> 15;
-    let j = (h & mask) * 6;
-    for (;;) {
-      const cnt = tab[j + 5];
-      if (cnt === 0) {
-        tab[j] = keyA; tab[j + 1] = keyB; tab[j + 2] = h;
-        tab[j + 3] = start; tab[j + 4] = len; tab[j + 5] = 1;
-        if (++used > cap * 0.7) grow();
-        break;
-      }
-      if (tab[j] === keyA && tab[j + 1] === keyB && tab[j + 4] === len) {
-        if (len <= 12) { tab[j + 5] = cnt + 1; break; }
-        // Long word: exact byte comparison, no string allocation.
-        const s0 = tab[j + 3];
-        let k = 12, same = true;
-        while (k < len) {
-          if (buf[s0 + k] !== buf[start + k]) { same = false; break; }
-          k++;
-        }
-        if (same) { tab[j + 5] = cnt + 1; break; }
-      }
-      j += 6;
-      if (j >= cap * 6) j = 0;
+    while (len < 12 && i < n) {
+      const c = b[i] - 96;
+      if (c < 1 || c > 26) break;
+      keyB = (keyB << 5) | c;
+      len++; i++;
+    }
+    if (len < 12) keyB <<= 5 * (12 - len);
+    else if (i < n && ((b[i] - 97) >>> 0) < 26) {
+      i++;
+      while (i < n && ((b[i] - 97) >>> 0) < 26) i++;
+      len = i - start;
     }
   }
-  len = 0;
+  let j = slotOf(keyA, keyB, start, len, i);
+  for (;;) {
+    const cnt = tab[j + 3];
+    if (cnt === 0) {
+      tab[j] = keyA; tab[j + 1] = keyB; tab[j + 2] = start; tab[j + 3] = 1;
+      lens[j >> 2] = len;
+      used[usedN++] = j;
+      if (usedN > cap * 0.7) grow();
+      break;
+    }
+    if (tab[j] === keyA && tab[j + 1] === keyB && lens[j >> 2] === len) {
+      if (len <= 12) { tab[j + 3] = cnt + 1; break; }
+      const s0 = tab[j + 2];
+      if (buf.compare(buf, start + 12, i, s0 + 12, s0 + len) === 0) {
+        tab[j + 3] = cnt + 1; break;
+      }
+    }
+    j += 4;
+    if (j >= cap * 4) j = 0;
+  }
 }
 
-// Top 10 by count desc, then word asc. Packed keys compare
-// lexicographically (5-bit letters, zero padding = end of word).
-const top = []; // [count, keyA, keyB, start, len]
-function lexLess(aA, aB, aStart, aLen, b) {
-  if (aA !== b[1]) return aA < b[1];
-  if (aB !== b[2]) return aB < b[2];
-  if (aLen <= 12 || b[4] <= 12) return aLen < b[4];
-  const m = aLen < b[4] ? aLen : b[4];
-  for (let k = 12; k < m; k++) {
-    const d = buf[aStart + k] - buf[b[3] + k];
-    if (d !== 0) return d < 0;
-  }
-  return aLen < b[4];
+// Top 10 by count desc, then word asc, in fixed typed arrays.
+const tC = new Int32Array(10), tA = new Int32Array(10),
+  tB = new Int32Array(10), tS = new Int32Array(10), tL = new Int32Array(10);
+let tn = 0;
+function lexLess(aA, aB, aS, aL, bIdx) {
+  if (aA !== tA[bIdx]) return aA < tA[bIdx];
+  if (aB !== tB[bIdx]) return aB < tB[bIdx];
+  const bL = tL[bIdx];
+  if (aL <= 12 || bL <= 12) return aL < bL;
+  const m = aL < bL ? aL : bL;
+  const d = buf.compare(buf, tS[bIdx] + 12, tS[bIdx] + m, aS + 12, aS + m);
+  if (d !== 0) return d < 0;
+  return aL < bL;
 }
 function consider(count, kA, kB, st, ln) {
-  if (count === 0) return;
-  if (top.length === 10) {
-    const w = top[9];
-    if (count < w[0]) return;
-    if (count === w[0] && !lexLess(kA, kB, st, ln, w)) return;
-    top.pop();
+  if (tn === 10) {
+    if (count < tC[9]) return;
+    if (count === tC[9] && !lexLess(kA, kB, st, ln, 9)) return;
   }
-  let i = top.length;
-  while (i > 0) {
-    const p = top[i - 1];
-    if (p[0] > count) break;
-    if (p[0] === count && lexLess(p[1], p[2], p[3], p[4], [count, kA, kB, st, ln])) break;
-    i--;
+  let p = tn < 10 ? tn : 9;
+  while (p > 0) {
+    const q = p - 1;
+    if (tC[q] > count) break;
+    if (tC[q] === count && !lexLess(kA, kB, st, ln, q)) break;
+    tC[p] = tC[q]; tA[p] = tA[q]; tB[p] = tB[q]; tS[p] = tS[q]; tL[p] = tL[q];
+    p--;
   }
-  top.splice(i, 0, [count, kA, kB, st, ln]);
+  tC[p] = count; tA[p] = kA; tB[p] = kB; tS[p] = st; tL[p] = ln;
+  if (tn < 10) tn++;
 }
-for (let idx = 0; idx < 702; idx++) {
-  const count = smallCount[idx];
+for (let idx = 0; idx < 18278; idx++) {
+  const count = direct[idx];
   if (count === 0) continue;
-  const st = smallStart[idx];
-  if (idx < 26) consider(count, (idx + 1) << 25, 0, st, 1);
-  else {
-    const a = ((idx - 26) / 26) | 0, b = (idx - 26) % 26;
-    consider(count, ((a + 1) << 25) | ((b + 1) << 20), 0, st, 2);
+  let kA, ln;
+  if (idx < 26) { ln = 1; kA = (idx + 1) << 25; }
+  else if (idx < 702) {
+    const r = idx - 26;
+    ln = 2; kA = (((r / 26 | 0) + 1) << 25) | ((r % 26 + 1) << 20);
+  } else {
+    const r = idx - 702;
+    ln = 3;
+    kA = (((r / 676 | 0) + 1) << 25) | ((((r / 26 | 0) % 26) + 1) << 20) |
+      ((r % 26 + 1) << 15);
   }
+  consider(count, kA, 0, -1 - idx, ln);
 }
-for (let i = 0; i < cap; i++) {
-  const o = i * 6;
-  if (tab[o + 5] !== 0) consider(tab[o + 5], tab[o], tab[o + 1], tab[o + 3], tab[o + 4]);
+for (let u = 0; u < usedN; u++) {
+  const o = used[u];
+  consider(tab[o + 3], tab[o], tab[o + 1], tab[o + 2], lens[o >> 2]);
 }
 
 let out = '';
-for (const t of top) out += buf.toString('latin1', t[3], t[3] + t[4]) + ' ' + t[0] + '\n';
+for (let x = 0; x < tn; x++) {
+  let w;
+  if (tS[x] >= 0) w = buf.toString('latin1', tS[x], tS[x] + tL[x]);
+  else {
+    const idx = -1 - tS[x];
+    if (tL[x] === 1) w = String.fromCharCode(97 + idx);
+    else if (tL[x] === 2) {
+      const r = idx - 26;
+      w = String.fromCharCode(97 + (r / 26 | 0), 97 + r % 26);
+    } else {
+      const r = idx - 702;
+      w = String.fromCharCode(97 + (r / 676 | 0), 97 + ((r / 26 | 0) % 26),
+        97 + r % 26);
+    }
+  }
+  out += w + ' ' + tC[x] + '\n';
+}
 fs.writeFileSync(outDir + '/' + name.replace(/\.in$/, '.out'), out);
 process.exit(0);
